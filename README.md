@@ -169,3 +169,11 @@ Tests cover:
   "latency_ms": 780.45
 }
 ```
+
+---
+
+## Database Performance & Query Optimization
+- Implemented **Supabase (PostgreSQL)** persistence for analyzed deals (`POST /api/v1/analyze-deal`) and history lookups (`GET /api/v1/deals/history`).
+- Added a **composite B-Tree index** on `(product_name, created_at DESC)` to optimize recency-ordered history queries.
+- Verified query execution plans via `EXPLAIN ANALYZE` — see [docs/db-benchmark.md](docs/db-benchmark.md).
+

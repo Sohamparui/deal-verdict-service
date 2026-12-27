@@ -1,0 +1,70 @@
+import time
+from typing import Optional
+from fastapi import APIRouter, HTTPException, Query
+from app.db.supabase import supabase
+from app.schemas.deal import FullAnalyzeResponse, ProductCompareRequest
+from app.services.ai_service import generate_deal_verdict
+
+router = APIRouter(prefix="/api/v1", tags=["Deals"])
+
+
+@router.post("/analyze-deal", response_model=FullAnalyzeResponse)
+async def analyze_deal(payload: ProductCompareRequest) -> FullAnalyzeResponse:
+    start_time = time.perf_counter()
+
+    # 1. Deterministic Python guardrail before LLM call
+    in_stock_offers = [o for o in payload.offers if o.in_stock]
+    if not in_stock_offers:
+        raise HTTPException(status_code=400, detail="All stores are out of stock!")
+
+    best_offer = min(in_stock_offers, key=lambda x: x.price_inr)
+
+    # 2. Call AI service layer
+    verdict = await generate_deal_verdict(
+        product_name=payload.product_name,
+        best_store=best_offer.store_name,
+        best_price=best_offer.price_inr,
+        in_stock_offers=in_stock_offers,
+    )
+
+    elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+
+    # 3. Persist result to Supabase PostgreSQL
+    try:
+        supabase.table("analyzed_deals").insert({
+            "product_name": payload.product_name,
+            "cheapest_store": best_offer.store_name,
+            "lowest_price_inr": best_offer.price_inr,
+            "buy_score": verdict.buy_score,
+            "headline": verdict.headline,
+            "latency_ms": elapsed_ms,
+        }).execute()
+    except Exception as db_err:
+        print(f"Database insert warning: {db_err}")
+
+    return FullAnalyzeResponse(
+        product=payload.product_name,
+        cheapest_store=best_offer.store_name,
+        lowest_price_inr=best_offer.price_inr,
+        ai_verdict=verdict,
+        latency_ms=elapsed_ms,
+    )
+
+
+@router.get("/deals/history")
+async def get_deal_history(
+    product_name: Optional[str] = Query(default=None, description="Filter by exact product name"),
+    limit: int = Query(default=10, ge=1, le=50),
+):
+    """Fetch recent analyzed deals (uses composite B-Tree index idx_deals_product_created)."""
+    query = (
+        supabase.table("analyzed_deals")
+        .select("*")
+        .order("created_at", desc=True)
+        .limit(limit)
+    )
+    if product_name:
+        query = query.eq("product_name", product_name)
+
+    res = query.execute()
+    return {"count": len(res.data), "deals": res.data}

@@ -177,3 +177,11 @@ Tests cover:
 - Added a **composite B-Tree index** on `(product_name, created_at DESC)` to optimize recency-ordered history queries.
 - Verified query execution plans via `EXPLAIN ANALYZE` — see [docs/db-benchmark.md](docs/db-benchmark.md).
 
+---
+
+## Architecture & Performance
+- **Modular Layout:** `app/core/` (config), `app/db/` (Supabase singleton), `app/services/` (Gemini AI with fallback), `app/api/routes/` (FastAPI routes).
+- **Cache-Aside Pattern:** Checks Supabase for an existing `product_name` + `cheapest_store` + `lowest_price_inr` match before calling Gemini.
+- **Measured Latency:** `13,709 ms` (Cache MISS / Gemini) → `1,291 ms` (Cache HIT / Supabase) — **>10× faster**.
+
+

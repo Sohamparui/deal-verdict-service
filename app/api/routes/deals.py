@@ -1,14 +1,16 @@
 import time
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException,Depends, Query
 from app.db.supabase import supabase
 from app.schemas.deal import AIDealVerdict, FullAnalyzeResponse, ProductCompareRequest
 from app.services.ai_service import generate_deal_verdict
+from app.core.security import verify_api_key
+
 
 router = APIRouter(prefix="/api/v1", tags=["Deals"])
 
 
-@router.post("/analyze-deal", response_model=FullAnalyzeResponse)
+@router.post("/analyze-deal", response_model=FullAnalyzeResponse, dependencies=[Depends(verify_api_key)])
 async def analyze_deal(payload: ProductCompareRequest) -> FullAnalyzeResponse:
     start_time = time.perf_counter()
 

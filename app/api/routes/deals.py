@@ -1,104 +1,97 @@
-import time
-from typing import Optional
-from fastapi import APIRouter, HTTPException,Depends, Query
-from app.db.supabase import supabase
-from app.schemas.deal import AIDealVerdict, FullAnalyzeResponse, ProductCompareRequest
-from app.services.ai_service import generate_deal_verdict
+import json
+import logging
+from fastapi import APIRouter, Depends, HTTPException, Query
 from app.core.security import verify_api_key
+from app.db.redis_client import redis_client
+from app.db.supabase import supabase
+from app.schemas.deals import (
+    DealRequest,
+    FullAnalyzeResponse,
+)
+from app.services.ai_service import generate_deal_verdict
 
-
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["Deals"])
 
+CACHE_TTL_SECONDS = 86400  # 24 hours
 
-@router.post("/analyze-deal", response_model=FullAnalyzeResponse, dependencies=[Depends(verify_api_key)])
-async def analyze_deal(payload: ProductCompareRequest) -> FullAnalyzeResponse:
-    start_time = time.perf_counter()
 
-    # 1. Deterministic Python guardrail before DB/LLM calls
+@router.post(
+    "/analyze-deal",
+    response_model=FullAnalyzeResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+async def analyze_deal(payload: DealRequest):
+    # 1. Deterministic Guardrail: filter in-stock offers in Python (0ms, no AI cost)
     in_stock_offers = [o for o in payload.offers if o.in_stock]
     if not in_stock_offers:
-        raise HTTPException(status_code=400, detail="All stores are out of stock!")
+        raise HTTPException(
+            status_code=400,
+            detail="No in-stock offers available for this product.",
+        )
 
+    # 2. Deterministic Math: find cheapest offer accurately before calling AI
     best_offer = min(in_stock_offers, key=lambda x: x.price_inr)
 
-    # 2. Cache-Aside Lookup: Check Supabase PostgreSQL first
-    try:
-        cached = (
-            supabase.table("analyzed_deals")
-            .select("*")
-            .eq("product_name", payload.product_name)
-            .eq("cheapest_store", best_offer.store_name)
-            .eq("lowest_price_inr", best_offer.price_inr)
-            .order("created_at", desc=True)
-            .limit(1)
-            .execute()
-        )
-        if cached.data:
-            row = cached.data[0]
-            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            return FullAnalyzeResponse(
-                product=row["product_name"],
-                cheapest_store=row["cheapest_store"],
-                lowest_price_inr=row["lowest_price_inr"],
-                ai_verdict=AIDealVerdict(
-                    buy_score=row["buy_score"],
-                    headline=row["headline"],
-                    pros=row.get("pros") or [],
-                    cons=row.get("cons") or [],
-                ),
-                latency_ms=elapsed_ms,
-            )
-    except Exception as cache_err:
-        print(f"Cache lookup warning: {cache_err}")
+    # Normalize key so case/whitespace differences still hit cache
+    cache_key = (
+        f"deal:{payload.product_name.strip().lower()}:"
+        f"{best_offer.store_name.strip().lower()}:{best_offer.price_inr}"
+    )
 
-    # 3. Cache MISS: Call Gemini AI service layer
+    # 3. L1 Cache Check: Redis (in-memory, ~5-20ms) with graceful fallback
+    try:
+        cached_deal = await redis_client.get(cache_key)
+        if cached_deal:
+            return json.loads(cached_deal)
+    except Exception as exc:
+        logger.warning("Redis L1 GET failed, falling back to Supabase: %s", exc)
+
+    # 4. L2 Cache Check: Supabase PostgreSQL (persistent)
+    existing = (
+        supabase.table("analyzed_deals")
+        .select("*")
+        .eq("product_name", payload.product_name)
+        .eq("cheapest_store", best_offer.store_name)
+        .eq("lowest_price_inr", best_offer.price_inr)
+        .limit(1)
+        .execute()
+    )
+
+    if existing.data:
+        record = existing.data[0]
+        # Warm L1 Redis cache so the next request is served from RAM
+        try:
+            await redis_client.set(
+                cache_key, json.dumps(record), ex=CACHE_TTL_SECONDS
+            )
+        except Exception as exc:
+            logger.warning("Redis L1 SET (warm) failed: %s", exc)
+        return record
+
+    # 5. Cache MISS: Call Gemini AI service
     verdict = await generate_deal_verdict(
         product_name=payload.product_name,
-        best_store=best_offer.store_name,
-        best_price=best_offer.price_inr,
+        best_offer=best_offer,
         in_stock_offers=in_stock_offers,
     )
 
-    elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    # 6. Persist to Supabase (L2) and cache in Redis (L1)
+    row_to_insert = {
+        "product_name": payload.product_name,
+        "cheapest_store": best_offer.store_name,
+        "lowest_price_inr": best_offer.price_inr,
+        "verdict": verdict.model_dump(),
+    }
 
-    # 4. Persist new result to Supabase PostgreSQL
+    inserted = supabase.table("analyzed_deals").insert(row_to_insert).execute()
+    saved_record = inserted.data[0] if inserted.data else row_to_insert
+
     try:
-        supabase.table("analyzed_deals").insert({
-            "product_name": payload.product_name,
-            "cheapest_store": best_offer.store_name,
-            "lowest_price_inr": best_offer.price_inr,
-            "buy_score": verdict.buy_score,
-            "headline": verdict.headline,
-            "pros": verdict.pros,
-            "cons": verdict.cons,
-            "latency_ms": elapsed_ms,
-        }).execute()
-    except Exception as db_err:
-        print(f"Database insert warning: {db_err}")
+        await redis_client.set(
+            cache_key, json.dumps(saved_record), ex=CACHE_TTL_SECONDS
+        )
+    except Exception as exc:
+        logger.warning("Redis L1 SET failed: %s", exc)
 
-    return FullAnalyzeResponse(
-        product=payload.product_name,
-        cheapest_store=best_offer.store_name,
-        lowest_price_inr=best_offer.price_inr,
-        ai_verdict=verdict,
-        latency_ms=elapsed_ms,
-    )
-
-
-@router.get("/deals/history")
-async def get_deal_history(
-    product_name: Optional[str] = Query(default=None, description="Filter by exact product name"),
-    limit: int = Query(default=10, ge=1, le=50),
-):
-    """Fetch recent analyzed deals (uses composite B-Tree index idx_deals_product_created)."""
-    query = (
-        supabase.table("analyzed_deals")
-        .select("*")
-        .order("created_at", desc=True)
-        .limit(limit)
-    )
-    if product_name:
-        query = query.eq("product_name", product_name)
-
-    res = query.execute()
-    return {"count": len(res.data), "deals": res.data}
+    return saved_record

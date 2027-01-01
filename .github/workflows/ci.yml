@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest
+        env:
+          GEMINI_API_KEY: "test-key"
+          APP_API_KEY: "test-api-key"
+          SUPABASE_URL: "https://example.supabase.co"
+          SUPABASE_KEY: "test-supabase-key"
+          REDIS_URL: "redis://localhost:6379/0"
+        run: pytest -v
